@@ -16,3 +16,13 @@ model Movement {
 
   @@index([item, site])
 }
+
+model PurchaseOrder {
+  id               String   @id @default(uuid())
+  item             String
+  site             String
+  orderedQuantity  Int
+  receivedQuantity Int      @default(0)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
