@@ -15,9 +15,10 @@ const port = Number(process.env.PORT ?? 3000);
 app.use(cors());
 app.use(express.json());
 
+// basic health check route
 app.get('/health', (_req, res) => res.json({ status: 'ok', service: 'stockroom-api' }));
 
-// ১. Append-only: নতুন স্টক মুভমেন্ট তৈরি
+// add new stock movement (append only)
 app.post('/api/movements', async (req, res) => {
   try {
     const { item, site, quantity, actor } = req.body;
@@ -36,7 +37,7 @@ app.post('/api/movements', async (req, res) => {
   }
 });
 
-// ২. সব মুভমেন্টের যোগফল (sum) থেকে Stock on hand বের করা
+// calculate current stock by summing all movments
 app.get('/api/stock-on-hand', async (req, res) => {
   try {
     const { item, site } = req.query;
@@ -60,11 +61,82 @@ app.get('/api/stock-on-hand', async (req, res) => {
   }
 });
 
-// ৩. Append-only নিয়ম: আপডেট বা ডিলিট ব্লক করা
+// block update or delete requests on movements
 app.all('/api/movements/:id', (_req, res) => {
   return res.status(405).json({
     error: 'Movements are append-only and cannot be updated or deleted.',
   });
+});
+
+// create a new purchase order
+app.post('/api/purchase-orders', async (req, res) => {
+  try {
+    const { item, site, orderedQuantity } = req.body;
+
+    if (!item || !site || typeof orderedQuantity !== 'number' || orderedQuantity <= 0) {
+      return res.status(400).json({ error: 'Valid item, site, and positive orderedQuantity are required' });
+    }
+
+    const po = await prisma.purchaseOrder.create({
+      data: { item, site, orderedQuantity, receivedQuantity: 0 },
+    });
+
+    return res.status(201).json({
+      ...po,
+      openQuantity: po.orderedQuantity - po.receivedQuantity,
+    });
+  } catch (error) {
+    return res.status(500).json({ error: 'Failed to create purchase order' });
+  }
+});
+
+// recive items against purchase order and block over-receipt
+app.post('/api/purchase-orders/:id/receive', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { quantity, actor } = req.body;
+
+    if (typeof quantity !== 'number' || quantity <= 0 || !actor) {
+      return res.status(400).json({ error: 'Positive numeric quantity and actor are required' });
+    }
+
+    const po = await prisma.purchaseOrder.findUnique({ where: { id } });
+    if (!po) {
+      return res.status(404).json({ error: 'Purchase order not found' });
+    }
+
+    const newTotalReceived = po.receivedQuantity + quantity;
+
+    // reject if received total goes over ordered quantity
+    if (newTotalReceived > po.orderedQuantity) {
+      return res.status(400).json({
+        error: `Over-receipt rejected: cannot receive ${quantity} units. Only ${po.orderedQuantity - po.receivedQuantity} units remaining open.`,
+      });
+    }
+
+    // update purchase order and record ledger movement together
+    const [updatedPo] = await prisma.$transaction([
+      prisma.purchaseOrder.update({
+        where: { id },
+        data: { receivedQuantity: newTotalReceived },
+      }),
+      prisma.movement.create({
+        data: {
+          item: po.item,
+          site: po.site,
+          quantity,
+          actor,
+        },
+      }),
+    ]);
+
+    return res.status(200).json({
+      ...updatedPo,
+      openQuantity: updatedPo.orderedQuantity - updatedPo.receivedQuantity,
+    });
+  } catch (error) {
+    return res.status(500).json({ error: 'Failed to process receipt' });
+  }
 });
 
 app.listen(port, '0.0.0.0', () => console.log(`StockRoom API listening on port ${port}`));
